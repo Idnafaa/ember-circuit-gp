@@ -51,44 +51,54 @@ export class Driver {
 
     const fwd = this.noseSpeed;
     const authority = Math.min(1, Math.abs(fwd) / 60) * (fwd < 0 ? -1 : 1);
-    this.nose += input.steer * HANDLING.turn * authority * dt * (this.inGrass ? 0.8 : 1);
+    const steerLoss = this.inGrass ? 0.8 : 1;
+    this.nose += input.steer * HANDLING.turn * authority * dt * steerLoss;
 
     const nx = Math.cos(this.nose);
     const ny = Math.sin(this.nose);
-    let along = this.sx * nx + this.sy * ny;
-    let across = -this.sx * ny + this.sy * nx;
+    let fwdSpeed = this.sx * nx + this.sy * ny;
+    let latSpeed = -this.sx * ny + this.sy * nx;
 
-    if (input.throttle) along += HANDLING.power * (this.mine ? 1 : this.pace) * dt;
+    const push = this.mine ? 1 : this.pace;
+    if (input.throttle) fwdSpeed += HANDLING.power * push * dt;
     if (input.brake) {
-      if (along > 12) along -= HANDLING.brakes * dt;
-      else along = Math.max(-HANDLING.vBack, along - HANDLING.reversePower * dt);
+      if (fwdSpeed > 12) fwdSpeed -= HANDLING.brakes * dt;
+      else fwdSpeed = Math.max(-HANDLING.vBack, fwdSpeed - HANDLING.reversePower * dt);
     }
     const hold = input.handbrake ? HANDLING.slideHold : HANDLING.hold;
-    across -= across * Math.min(1, hold * dt);
-    this.slide = Math.max(-1, Math.min(1, across / 90));
+    latSpeed -= latSpeed * Math.min(1, hold * dt);
+    this.slide = Math.max(-1, Math.min(1, latSpeed / 90));
 
-    along -= along * HANDLING.wind * dt * 0.12;
-    along -= Math.sign(along) * Math.min(Math.abs(along), HANDLING.rolling * dt);
-    const cap = this.inGrass ? HANDLING.grassMax : HANDLING.vMax * (this.mine ? 1 : this.pace);
-    if (along > cap) along -= (along - cap) * Math.min(1, (this.inGrass ? HANDLING.grassPull : 0.6) * dt);
-    if (this.inGrass) along -= along * 0.55 * dt;
+    const dragLoss = fwdSpeed * HANDLING.wind * dt * 0.12;
+    fwdSpeed -= dragLoss;
+    const rollLoss = Math.sign(fwdSpeed) * Math.min(Math.abs(fwdSpeed), HANDLING.rolling * dt);
+    fwdSpeed -= rollLoss;
+    const cap = this.inGrass ? HANDLING.grassMax : HANDLING.vMax * push;
+    if (fwdSpeed > cap) {
+      const over = fwdSpeed - cap;
+      const pull = this.inGrass ? HANDLING.grassPull : 0.6;
+      fwdSpeed -= over * Math.min(1, pull * dt);
+    }
+    if (this.inGrass) fwdSpeed -= fwdSpeed * 0.55 * dt;
 
-    this.sx = nx * along - ny * across;
-    this.sy = ny * along + nx * across;
+    this.sx = nx * fwdSpeed - ny * latSpeed;
+    this.sy = ny * fwdSpeed + nx * latSpeed;
     this.x += this.sx * dt;
     this.y += this.sy * dt;
 
     // Leave a mark while sliding hard, a puff while chewing grass.
-    if (Math.abs(this.slide) > 0.25 && this.paceNow > 60) {
+    const sliding = Math.abs(this.slide) > 0.25 && this.paceNow > 60;
+    if (sliding) {
       this.marks.push({ x: this.x, y: this.y, nose: this.nose, age: 0 });
       if (this.marks.length > 90) this.marks.shift();
     }
-    for (const m of this.marks) m.age += dt;
-    if (this.inGrass && this.paceNow > 50) {
+    for (let k = 0; k < this.marks.length; k += 1) this.marks[k].age += dt;
+    const dusty = this.inGrass && this.paceNow > 50;
+    if (dusty) {
       this.puffs.push({ x: this.x, y: this.y, age: 0 });
       if (this.puffs.length > 24) this.puffs.shift();
     }
-    for (const p of this.puffs) p.age += dt;
+    for (let k = 0; k < this.puffs.length; k += 1) this.puffs[k].age += dt;
     this.marks = this.marks.filter((m) => m.age < 1.6);
     this.puffs = this.puffs.filter((p) => p.age < 0.7);
   }
@@ -110,14 +120,18 @@ export function autoDrive(car, loop) {
   const tx = tp[0] - Math.sin(dir) * car.line;
   const ty = tp[1] + Math.cos(dir) * car.line;
   const want = Math.atan2(ty - car.y, tx - car.x);
-  const steer = Math.max(-1, Math.min(1, fold(want - car.nose) * 2.4));
+  const err = fold(want - car.nose);
+  const steer = Math.max(-1, Math.min(1, err * 2.4));
 
   // Corner speed from the bend ahead, floored so the hairpin is taken slowly
   // but never braked to a standstill (braking at crawl speed reverses the car).
-  const bend = Math.abs(fold(loop.dirAt(car.dot + 26) - loop.dirAt(car.dot + 4)));
+  const aheadNear = loop.dirAt(car.dot + 4);
+  const aheadFar = loop.dirAt(car.dot + 26);
+  const bend = Math.abs(fold(aheadFar - aheadNear));
   const corner = Math.max(88, 300 - bend * 235) * car.skill;
   const throttle = car.noseSpeed < corner ? 1 : 0;
-  const brake = car.noseSpeed > corner + 26 && car.noseSpeed > 40 ? 1 : 0;
+  const tooFast = car.noseSpeed > corner + 26 && car.noseSpeed > 40;
+  const brake = tooFast ? 1 : 0;
   return { throttle, brake, steer, handbrake: false };
 }
 
@@ -131,15 +145,19 @@ export function collide(cars) {
       const dy = b.y - a.y;
       const d = Math.hypot(dx, dy);
       const gap = 24;
-      if (d > 0.01 && d < gap) {
-        const push = (gap - d) / 2;
-        const ux = dx / d;
-        const uy = dy / d;
-        a.x -= ux * push; a.y -= uy * push;
-        b.x += ux * push; b.y += uy * push;
-        a.sx *= 0.97; a.sy *= 0.97;
-        b.sx *= 0.97; b.sy *= 0.97;
-      }
+      if (d <= 0.01 || d >= gap) continue;
+      const push = (gap - d) / 2;
+      const ux = dx / d;
+      const uy = dy / d;
+      a.x -= ux * push;
+      a.y -= uy * push;
+      b.x += ux * push;
+      b.y += uy * push;
+      const damp = 0.97;
+      a.sx *= damp;
+      a.sy *= damp;
+      b.sx *= damp;
+      b.sy *= damp;
     }
   }
 }

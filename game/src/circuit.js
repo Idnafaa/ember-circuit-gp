@@ -4,15 +4,17 @@
 
 import { ASPHALT, WAYPOINTS } from './settings.js';
 
+// One Catmull-Rom segment, evaluated with Horner-style nesting so the
+// blending stays stable across the whole loop.
 function curve(a, b, c, d, t) {
-  const u = t * t;
-  const v = u * t;
-  const blend = (k) => 0.5 * (
-    2 * b[k]
-    + (-a[k] + c[k]) * t
-    + (2 * a[k] - 5 * b[k] + 4 * c[k] - d[k]) * u
-    + (-a[k] + 3 * b[k] - 3 * c[k] + d[k]) * v
-  );
+  const t2 = t * t;
+  const t3 = t2 * t;
+  const blend = (k) => {
+    const p0 = -a[k] + c[k];
+    const p1 = 2 * a[k] - 5 * b[k] + 4 * c[k] - d[k];
+    const p2 = -a[k] + 3 * b[k] - 3 * c[k] + d[k];
+    return 0.5 * (2 * b[k] + p0 * t + p1 * t2 + p2 * t3);
+  };
   return [blend(0), blend(1)];
 }
 
@@ -20,19 +22,25 @@ export class Loop {
   constructor() {
     const pts = WAYPOINTS;
     const raw = [];
-    for (let i = 0; i < pts.length; i += 1) {
+    let i = 0;
+    while (i < pts.length) {
       const a = pts[(i + pts.length - 1) % pts.length];
       const b = pts[i];
       const c = pts[(i + 1) % pts.length];
       const d = pts[(i + 2) % pts.length];
-      for (let s = 0; s < 24; s += 1) raw.push(curve(a, b, c, d, s / 24));
+      let s = 0;
+      while (s < 24) {
+        raw.push(curve(a, b, c, d, s / 24));
+        s += 1;
+      }
+      i += 1;
     }
     // Cumulative length of the raw polyline, closed back on itself.
     const cum = [0];
-    for (let i = 1; i <= raw.length; i += 1) {
-      const p = raw[i - 1];
-      const q = raw[i % raw.length];
-      cum.push(cum[i - 1] + Math.hypot(q[0] - p[0], q[1] - p[1]));
+    for (let k = 1; k <= raw.length; k += 1) {
+      const p = raw[k - 1];
+      const q = raw[k % raw.length];
+      cum.push(cum[k - 1] + Math.hypot(q[0] - p[0], q[1] - p[1]));
     }
     this.length = cum[cum.length - 1];
     this.dots = [];
@@ -66,19 +74,29 @@ export class Loop {
     const n = this.dots.length;
     let best = -1;
     let bestSq = Infinity;
-    const test = (i) => {
-      const p = this.dots[i];
-      const d2 = (p[0] - x) * (p[0] - x) + (p[1] - y) * (p[1] - y);
-      if (d2 < bestSq) { bestSq = d2; best = i; }
+    const test = (idx) => {
+      const p = this.dots[idx];
+      const dx = p[0] - x;
+      const dy = p[1] - y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bestSq) {
+        bestSq = d2;
+        best = idx;
+      }
     };
     if (hint >= 0) {
-      for (let o = -30; o <= 30; o += 1) test(((hint + o) % n + n) % n);
+      let o = -30;
+      while (o <= 30) {
+        test(((hint + o) % n + n) % n);
+        o += 1;
+      }
       if (bestSq > 90 * 90) {
-        best = -1; bestSq = Infinity;
-        for (let i = 0; i < n; i += 1) test(i);
+        best = -1;
+        bestSq = Infinity;
+        for (let k = 0; k < n; k += 1) test(k);
       }
     } else {
-      for (let i = 0; i < n; i += 1) test(i);
+      for (let k = 0; k < n; k += 1) test(k);
     }
     const p = this.dots[best];
     const dir = this.dirAt(best);

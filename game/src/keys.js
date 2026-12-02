@@ -30,7 +30,7 @@ export class Pad {
     };
   }
 
-  hit(code) {
+  tapped(code) {
     const found = this.justPressed.has(code);
     this.justPressed.delete(code);
     return found;

@@ -1,5 +1,6 @@
 // The meeting: the grid, the lights, lap counting from unwrapped travel,
-// live places, lap times, the gap to the car ahead, and the final table.
+// live places, lap times, the gap to the car ahead, overtake flashes, and
+// the final table.
 
 import { MY_PAINT, RACE, RIVAL_PAINT, RIVAL_TAGS } from './settings.js';
 import { Driver, autoDrive, collide } from './vehicles.js';
@@ -24,10 +25,11 @@ export class Meeting {
     this.cars.push(this.me);
     for (let i = 0; i < RACE.rivals; i += 1) {
       const row = Math.floor(i / 2) + 1;
+      const lanes = [-19, 17, -6, 21, 3];
       const car = new Driver(this.loop, start - row * 9, slots[i % 2], RIVAL_PAINT[i], RIVAL_TAGS[i], false);
       car.skill = 0.9 + (i % 5) * 0.035;
       car.pace = 0.94 + (i % 5) * 0.022;
-      car.line = [-19, 17, -6, 21, 3][i];
+      car.line = lanes[i];
       this.cars.push(car);
     }
     this.state = ST_TITLE;
@@ -41,6 +43,7 @@ export class Meeting {
     this.myLap = 1;
     this.flag = '';
     this.flagLeft = 0;
+    this.lastPlace = 1;
   }
 
   start() {
@@ -55,32 +58,31 @@ export class Meeting {
   }
 
   // Live running order, best first.
-  ranking() {
-    return [...this.cars].sort((a, b) => {
-      if (a.done && b.done) return a.doneAt - b.doneAt;
+  order() {
+    const copy = [...this.cars];
+    copy.sort((a, b) => {
+      const bothDone = a.done && b.done;
+      if (bothDone) return a.doneAt - b.doneAt;
       if (a.done) return -1;
       if (b.done) return 1;
       return b.travel - a.travel;
     });
+    return copy;
   }
 
-  myPlace() {
-    return this.ranking().indexOf(this.me) + 1;
+  place() {
+    return this.order().indexOf(this.me) + 1;
   }
 
   // Gap in seconds to the car directly ahead of the player, if any.
-  gapAhead() {
-    const order = this.ranking();
-    const at = order.indexOf(this.me);
+  gapToFront() {
+    const standing = this.order();
+    const at = standing.indexOf(this.me);
     if (at <= 0) return null;
-    const ahead = order[at - 1];
-    const gap = (ahead.travel - this.me.travel) / this.loop.dots.length;
-    return gap * this.lapBestOrTypical();
-  }
-
-  lapBestOrTypical() {
-    if (this.lapBest !== null) return this.lapBest;
-    return 15;
+    const ahead = standing[at - 1];
+    const lapsAhead = (ahead.travel - this.me.travel) / this.loop.dots.length;
+    const typical = this.lapBest !== null ? this.lapBest : 15;
+    return lapsAhead * typical;
   }
 
   update(dt, myInput) {
@@ -104,9 +106,10 @@ export class Meeting {
         continue;
       }
       const input = car.mine ? myInput : autoDrive(car, this.loop);
-      const before = Math.floor(car.travel / this.loop.dots.length);
+      const lapCount = this.loop.dots.length;
+      const before = Math.floor(car.travel / lapCount);
       car.move(dt, input, this.loop);
-      const after = Math.floor(car.travel / this.loop.dots.length);
+      const after = Math.floor(car.travel / lapCount);
       if (after > before) {
         car.lap = after + 1;
         if (car.mine) this.onMyLap();
@@ -118,6 +121,14 @@ export class Meeting {
       }
     }
     collide(this.cars);
+
+    // Flash a banner when the player gains a place.
+    const now = this.place();
+    if (now < this.lastPlace && this.state === ST_RACING) {
+      this.flag = `P${now}! Overtake!`;
+      this.flagLeft = 1.4;
+    }
+    this.lastPlace = now;
   }
 
   onMyLap() {
@@ -141,5 +152,6 @@ export function clockText(seconds) {
   if (seconds === null || seconds === undefined) return '--:--.0';
   const m = Math.floor(seconds / 60);
   const s = seconds - m * 60;
-  return `${m}:${s < 10 ? '0' : ''}${s.toFixed(1)}`;
+  const pad = s < 10 ? '0' : '';
+  return `${m}:${pad}${s.toFixed(1)}`;
 }
