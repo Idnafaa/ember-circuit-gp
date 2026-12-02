@@ -1,83 +1,100 @@
-// Car physics and rival driving. A car is a point with a heading and a
-// velocity that only partly follows the nose, so braking late, sliding with
-// the handbrake and cutting onto the grass all feel the way a driver expects.
+// Drivers and their physics. A driver is a point with a nose direction and
+// a velocity that only partly follows the nose, so braking late, sliding
+// with the handbrake and cutting onto the grass all feel the way a racer
+// expects. Skid marks and dust are recorded here and painted elsewhere.
 
-import { CAR_TUNE } from './settings.js';
+import { HANDLING } from './settings.js';
 
-export class Racer {
-  constructor(circuit, startIndex, offset, paint, label, isPlayer) {
-    const p = circuit.sampleAt(startIndex);
-    const heading = circuit.headingAt(startIndex);
-    this.x = p[0] - Math.sin(heading) * offset;
-    this.y = p[1] + Math.cos(heading) * offset;
-    this.heading = heading;
-    this.vx = 0;
-    this.vy = 0;
+export class Driver {
+  constructor(loop, startIndex, offset, paint, tag, mine) {
+    const p = loop.at(startIndex);
+    const dir = loop.dirAt(startIndex);
+    this.x = p[0] - Math.sin(dir) * offset;
+    this.y = p[1] + Math.cos(dir) * offset;
+    this.nose = dir;
+    this.sx = 0;
+    this.sy = 0;
     this.paint = paint;
-    this.label = label;
-    this.isPlayer = isPlayer;
-    this.sample = startIndex;
-    this.covered = 0; // samples of road covered, unwrapped across laps
-    this.previousSample = startIndex;
+    this.tag = tag;
+    this.mine = mine;
+    this.dot = startIndex;
+    this.travel = 0; // samples of road covered, unwrapped across laps
+    this.prevDot = startIndex;
     this.lap = 1;
     this.done = false;
-    this.finishAt = null;
-    this.onGrass = false;
-    this.drift = 0; // visual slide amount, -1..1
+    this.doneAt = null;
+    this.inGrass = false;
+    this.slide = 0; // visual drift amount, -1..1
     this.skill = 1;
     this.pace = 1;
-    this.lane = offset;
+    this.line = offset;
+    this.marks = []; // recent skid-mark spots: {x, y, nose, age}
+    this.puffs = []; // dust puffs kicked up off-track: {x, y, age}
   }
 
-  get speed() { return Math.hypot(this.vx, this.vy); }
-  get aheadSpeed() { return this.vx * Math.cos(this.heading) + this.vy * Math.sin(this.heading); }
-  get speedKmh() { return Math.round(this.speed * 0.62); }
+  get paceNow() { return Math.hypot(this.sx, this.sy); }
+  get noseSpeed() { return this.sx * Math.cos(this.nose) + this.sy * Math.sin(this.nose); }
+  get kmh() { return Math.round(this.paceNow * 0.62); }
 
-  advance(dt, control, circuit) {
-    const near = circuit.closest(this.x, this.y, this.sample);
-    this.sample = near.index;
-    this.onGrass = !circuit.onRoad(near.distance);
+  move(dt, input, loop) {
+    const spot = loop.near(this.x, this.y, this.dot);
+    this.dot = spot.index;
+    this.inGrass = !loop.onAsphalt(spot.dist);
 
-    // Unwrap progress around the loop so lap counting never jumps.
-    const n = circuit.samples.length;
-    let delta = near.index - this.previousSample;
-    if (delta > n / 2) delta -= n;
-    if (delta < -n / 2) delta += n;
-    if (Math.abs(delta) < 40) this.covered += delta;
-    this.previousSample = near.index;
+    // Unwrap travel around the loop so lap counting never jumps.
+    const n = loop.dots.length;
+    let step = spot.index - this.prevDot;
+    if (step > n / 2) step -= n;
+    if (step < -n / 2) step += n;
+    if (Math.abs(step) < 40) this.travel += step;
+    this.prevDot = spot.index;
 
-    const forwardNow = this.aheadSpeed;
-    const steerPower = Math.min(1, Math.abs(forwardNow) / 60) * (forwardNow < 0 ? -1 : 1);
-    this.heading += control.steer * CAR_TUNE.turnRate * steerPower * dt * (this.onGrass ? 0.8 : 1);
+    const fwd = this.noseSpeed;
+    const authority = Math.min(1, Math.abs(fwd) / 60) * (fwd < 0 ? -1 : 1);
+    this.nose += input.steer * HANDLING.turn * authority * dt * (this.inGrass ? 0.8 : 1);
 
-    const nx = Math.cos(this.heading);
-    const ny = Math.sin(this.heading);
-    let along = this.vx * nx + this.vy * ny;
-    let sideways = -this.vx * ny + this.vy * nx;
+    const nx = Math.cos(this.nose);
+    const ny = Math.sin(this.nose);
+    let along = this.sx * nx + this.sy * ny;
+    let across = -this.sx * ny + this.sy * nx;
 
-    if (control.throttle) along += CAR_TUNE.throttle * (this.isPlayer ? 1 : this.pace) * dt;
-    if (control.brake) {
-      if (along > 12) along -= CAR_TUNE.braking * dt;
-      else along = Math.max(-CAR_TUNE.topReverse, along - CAR_TUNE.backing * dt);
+    if (input.throttle) along += HANDLING.power * (this.mine ? 1 : this.pace) * dt;
+    if (input.brake) {
+      if (along > 12) along -= HANDLING.brakes * dt;
+      else along = Math.max(-HANDLING.vBack, along - HANDLING.reversePower * dt);
     }
-    const grip = control.handbrake ? CAR_TUNE.slideGrip : CAR_TUNE.grip;
-    sideways -= sideways * Math.min(1, grip * dt);
-    this.drift = Math.max(-1, Math.min(1, sideways / 90));
+    const hold = input.handbrake ? HANDLING.slideHold : HANDLING.hold;
+    across -= across * Math.min(1, hold * dt);
+    this.slide = Math.max(-1, Math.min(1, across / 90));
 
-    along -= along * CAR_TUNE.airDrag * dt * 0.12;
-    along -= Math.sign(along) * Math.min(Math.abs(along), CAR_TUNE.rollingDrag * dt);
-    const cap = this.onGrass ? CAR_TUNE.grassTop : CAR_TUNE.topSpeed * (this.isPlayer ? 1 : this.pace);
-    if (along > cap) along -= (along - cap) * Math.min(1, (this.onGrass ? CAR_TUNE.grassDrag : 0.6) * dt);
-    if (this.onGrass) along -= along * 0.55 * dt;
+    along -= along * HANDLING.wind * dt * 0.12;
+    along -= Math.sign(along) * Math.min(Math.abs(along), HANDLING.rolling * dt);
+    const cap = this.inGrass ? HANDLING.grassMax : HANDLING.vMax * (this.mine ? 1 : this.pace);
+    if (along > cap) along -= (along - cap) * Math.min(1, (this.inGrass ? HANDLING.grassPull : 0.6) * dt);
+    if (this.inGrass) along -= along * 0.55 * dt;
 
-    this.vx = nx * along - ny * sideways;
-    this.vy = ny * along + nx * sideways;
-    this.x += this.vx * dt;
-    this.y += this.vy * dt;
+    this.sx = nx * along - ny * across;
+    this.sy = ny * along + nx * across;
+    this.x += this.sx * dt;
+    this.y += this.sy * dt;
+
+    // Leave a mark while sliding hard, a puff while chewing grass.
+    if (Math.abs(this.slide) > 0.25 && this.paceNow > 60) {
+      this.marks.push({ x: this.x, y: this.y, nose: this.nose, age: 0 });
+      if (this.marks.length > 90) this.marks.shift();
+    }
+    for (const m of this.marks) m.age += dt;
+    if (this.inGrass && this.paceNow > 50) {
+      this.puffs.push({ x: this.x, y: this.y, age: 0 });
+      if (this.puffs.length > 24) this.puffs.shift();
+    }
+    for (const p of this.puffs) p.age += dt;
+    this.marks = this.marks.filter((m) => m.age < 1.6);
+    this.puffs = this.puffs.filter((p) => p.age < 0.7);
   }
 }
 
-function wrapAngle(a) {
+function fold(a) {
   let d = a;
   while (d > Math.PI) d -= Math.PI * 2;
   while (d < -Math.PI) d += Math.PI * 2;
@@ -85,27 +102,27 @@ function wrapAngle(a) {
 }
 
 // Fair rival driving: aim at a point ahead on the racing line, brake for bends.
-export function aiDrive(car, circuit) {
-  const look = 7 + Math.round(car.speed / 9);
-  const targetIndex = car.sample + look;
-  const tp = circuit.sampleAt(targetIndex);
-  const heading = circuit.headingAt(targetIndex);
-  const tx = tp[0] - Math.sin(heading) * car.lane;
-  const ty = tp[1] + Math.cos(heading) * car.lane;
+export function autoDrive(car, loop) {
+  const look = 7 + Math.round(car.paceNow / 9);
+  const goalIndex = car.dot + look;
+  const tp = loop.at(goalIndex);
+  const dir = loop.dirAt(goalIndex);
+  const tx = tp[0] - Math.sin(dir) * car.line;
+  const ty = tp[1] + Math.cos(dir) * car.line;
   const want = Math.atan2(ty - car.y, tx - car.x);
-  const steer = Math.max(-1, Math.min(1, wrapAngle(want - car.heading) * 2.4));
+  const steer = Math.max(-1, Math.min(1, fold(want - car.nose) * 2.4));
 
   // Corner speed from the bend ahead, floored so the hairpin is taken slowly
   // but never braked to a standstill (braking at crawl speed reverses the car).
-  const bend = Math.abs(wrapAngle(circuit.headingAt(car.sample + 26) - circuit.headingAt(car.sample + 4)));
-  const cornerSpeed = Math.max(88, 300 - bend * 235) * car.skill;
-  const throttle = car.aheadSpeed < cornerSpeed ? 1 : 0;
-  const brake = car.aheadSpeed > cornerSpeed + 26 && car.aheadSpeed > 40 ? 1 : 0;
+  const bend = Math.abs(fold(loop.dirAt(car.dot + 26) - loop.dirAt(car.dot + 4)));
+  const corner = Math.max(88, 300 - bend * 235) * car.skill;
+  const throttle = car.noseSpeed < corner ? 1 : 0;
+  const brake = car.noseSpeed > corner + 26 && car.noseSpeed > 40 ? 1 : 0;
   return { throttle, brake, steer, handbrake: false };
 }
 
-// Soft car-to-car contact: overlapping cars push apart and trade a little speed.
-export function bumpCars(cars) {
+// Soft contact between cars: overlapping drivers push apart and trade speed.
+export function collide(cars) {
   for (let i = 0; i < cars.length; i += 1) {
     for (let j = i + 1; j < cars.length; j += 1) {
       const a = cars[i];
@@ -113,15 +130,15 @@ export function bumpCars(cars) {
       const dx = b.x - a.x;
       const dy = b.y - a.y;
       const d = Math.hypot(dx, dy);
-      const minGap = 24;
-      if (d > 0.01 && d < minGap) {
-        const push = (minGap - d) / 2;
+      const gap = 24;
+      if (d > 0.01 && d < gap) {
+        const push = (gap - d) / 2;
         const ux = dx / d;
         const uy = dy / d;
         a.x -= ux * push; a.y -= uy * push;
         b.x += ux * push; b.y += uy * push;
-        a.vx *= 0.97; a.vy *= 0.97;
-        b.vx *= 0.97; b.vy *= 0.97;
+        a.sx *= 0.97; a.sy *= 0.97;
+        b.sx *= 0.97; b.sy *= 0.97;
       }
     }
   }

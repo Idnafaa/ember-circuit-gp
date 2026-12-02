@@ -1,128 +1,143 @@
-// Race state: the grid, the countdown, lap counting from unwrapped progress,
-// live positions, lap times and the final classification.
+// The meeting: the grid, the lights, lap counting from unwrapped travel,
+// live places, lap times, the gap to the car ahead, and the final table.
 
-import { PLAYER_PAINT, RACE_RULES, RIVAL_NAMES, RIVAL_PAINT } from './settings.js';
-import { Racer, aiDrive, bumpCars } from './vehicles.js';
+import { MY_PAINT, RACE, RIVAL_PAINT, RIVAL_TAGS } from './settings.js';
+import { Driver, autoDrive, collide } from './vehicles.js';
 
-export const PHASE_TITLE = 'title';
-export const PHASE_COUNTDOWN = 'countdown';
-export const PHASE_RACING = 'racing';
-export const PHASE_FINISHED = 'finished';
+export const ST_TITLE = 'title';
+export const ST_LIGHTS = 'lights';
+export const ST_RACING = 'racing';
+export const ST_DONE = 'done';
 
-export class GrandPrix {
-  constructor(circuit) {
-    this.circuit = circuit;
-    this.lineUp();
+export class Meeting {
+  constructor(loop) {
+    this.loop = loop;
+    this.grid();
   }
 
-  lineUp() {
+  grid() {
     const start = 8; // a sample just past the start-line sample 0
     this.cars = [];
     const slots = [-22, 22];
     // Player on the front row, rivals behind in two columns.
-    this.player = new Racer(this.circuit, start, slots[0], PLAYER_PAINT, 'You', true);
-    this.cars.push(this.player);
-    for (let i = 0; i < RACE_RULES.rivalCount; i += 1) {
+    this.me = new Driver(this.loop, start, slots[0], MY_PAINT, 'You', true);
+    this.cars.push(this.me);
+    for (let i = 0; i < RACE.rivals; i += 1) {
       const row = Math.floor(i / 2) + 1;
-      const car = new Racer(this.circuit, start - row * 9, slots[i % 2], RIVAL_PAINT[i], RIVAL_NAMES[i], false);
+      const car = new Driver(this.loop, start - row * 9, slots[i % 2], RIVAL_PAINT[i], RIVAL_TAGS[i], false);
       car.skill = 0.9 + (i % 5) * 0.035;
       car.pace = 0.94 + (i % 5) * 0.022;
-      car.lane = [-19, 17, -6, 21, 3][i];
+      car.line = [-19, 17, -6, 21, 3][i];
       this.cars.push(car);
     }
-    this.phase = PHASE_TITLE;
-    this.countdownLeft = 0;
+    this.state = ST_TITLE;
+    this.lightsLeft = 0;
     this.clock = 0;
-    this.lapBegan = 0;
-    this.currentLap = 0;
-    this.lastLap = null;
-    this.bestLap = null;
-    this.lapTimes = [];
-    this.playerLap = 1;
-    this.banner = '';
-    this.bannerLeft = 0;
+    this.lapStart = 0;
+    this.lapNow = 0;
+    this.lapLast = null;
+    this.lapBest = null;
+    this.laps = [];
+    this.myLap = 1;
+    this.flag = '';
+    this.flagLeft = 0;
   }
 
-  begin() {
-    this.lineUp();
-    this.phase = PHASE_COUNTDOWN;
-    this.countdownLeft = RACE_RULES.startDelay;
+  start() {
+    this.grid();
+    this.state = ST_LIGHTS;
+    this.lightsLeft = RACE.lights;
   }
 
-  get countdownDigit() {
-    if (this.phase !== PHASE_COUNTDOWN) return 0;
-    return Math.max(1, Math.ceil(this.countdownLeft - 0.2));
+  get lightDigit() {
+    if (this.state !== ST_LIGHTS) return 0;
+    return Math.max(1, Math.ceil(this.lightsLeft - 0.2));
   }
 
   // Live running order, best first.
-  order() {
+  ranking() {
     return [...this.cars].sort((a, b) => {
-      if (a.done && b.done) return a.finishAt - b.finishAt;
+      if (a.done && b.done) return a.doneAt - b.doneAt;
       if (a.done) return -1;
       if (b.done) return 1;
-      return b.covered - a.covered;
+      return b.travel - a.travel;
     });
   }
 
-  playerPlace() {
-    return this.order().indexOf(this.player) + 1;
+  myPlace() {
+    return this.ranking().indexOf(this.me) + 1;
   }
 
-  tick(dt, playerControls) {
-    if (this.bannerLeft > 0) this.bannerLeft -= dt;
-    if (this.phase === PHASE_COUNTDOWN) {
-      this.countdownLeft -= dt;
-      if (this.countdownLeft <= 0) {
-        this.phase = PHASE_RACING;
+  // Gap in seconds to the car directly ahead of the player, if any.
+  gapAhead() {
+    const order = this.ranking();
+    const at = order.indexOf(this.me);
+    if (at <= 0) return null;
+    const ahead = order[at - 1];
+    const gap = (ahead.travel - this.me.travel) / this.loop.dots.length;
+    return gap * this.lapBestOrTypical();
+  }
+
+  lapBestOrTypical() {
+    if (this.lapBest !== null) return this.lapBest;
+    return 15;
+  }
+
+  update(dt, myInput) {
+    if (this.flagLeft > 0) this.flagLeft -= dt;
+    if (this.state === ST_LIGHTS) {
+      this.lightsLeft -= dt;
+      if (this.lightsLeft <= 0) {
+        this.state = ST_RACING;
         this.clock = 0;
-        this.lapBegan = 0;
+        this.lapStart = 0;
       }
       return;
     }
-    if (this.phase !== PHASE_RACING) return;
+    if (this.state !== ST_RACING) return;
     this.clock += dt;
-    this.currentLap = this.clock - this.lapBegan;
+    this.lapNow = this.clock - this.lapStart;
 
     for (const car of this.cars) {
       if (car.done) {
-        car.advance(dt, aiDrive(car, this.circuit), this.circuit);
+        car.move(dt, autoDrive(car, this.loop), this.loop);
         continue;
       }
-      const controls = car.isPlayer ? playerControls : aiDrive(car, this.circuit);
-      const before = Math.floor(car.covered / this.circuit.samples.length);
-      car.advance(dt, controls, this.circuit);
-      const after = Math.floor(car.covered / this.circuit.samples.length);
+      const input = car.mine ? myInput : autoDrive(car, this.loop);
+      const before = Math.floor(car.travel / this.loop.dots.length);
+      car.move(dt, input, this.loop);
+      const after = Math.floor(car.travel / this.loop.dots.length);
       if (after > before) {
         car.lap = after + 1;
-        if (car.isPlayer) this.onPlayerLapCrossing();
-        if (car.lap > RACE_RULES.totalLaps) {
+        if (car.mine) this.onMyLap();
+        if (car.lap > RACE.laps) {
           car.done = true;
-          car.finishAt = this.clock;
-          if (car.isPlayer) this.phase = PHASE_FINISHED;
+          car.doneAt = this.clock;
+          if (car.mine) this.state = ST_DONE;
         }
       }
     }
-    bumpCars(this.cars);
+    collide(this.cars);
   }
 
-  onPlayerLapCrossing() {
-    const t = this.currentLap;
-    this.lapTimes.push(t);
-    this.lastLap = t;
-    if (this.bestLap === null || t < this.bestLap) this.bestLap = t;
-    this.lapBegan = this.clock;
-    this.playerLap = Math.min(RACE_RULES.totalLaps, this.playerLap + 1);
-    if (this.playerLap === RACE_RULES.totalLaps) {
-      this.banner = 'Final lap!';
-      this.bannerLeft = 2.2;
+  onMyLap() {
+    const t = this.lapNow;
+    this.laps.push(t);
+    this.lapLast = t;
+    if (this.lapBest === null || t < this.lapBest) this.lapBest = t;
+    this.lapStart = this.clock;
+    this.myLap = Math.min(RACE.laps, this.myLap + 1);
+    if (this.myLap === RACE.laps) {
+      this.flag = 'Final lap!';
+      this.flagLeft = 2.2;
     } else {
-      this.banner = `Lap ${this.playerLap}`;
-      this.bannerLeft = 1.6;
+      this.flag = `Lap ${this.myLap}`;
+      this.flagLeft = 1.6;
     }
   }
 }
 
-export function formatClock(seconds) {
+export function clockText(seconds) {
   if (seconds === null || seconds === undefined) return '--:--.0';
   const m = Math.floor(seconds / 60);
   const s = seconds - m * 60;
